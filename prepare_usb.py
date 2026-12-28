@@ -32,16 +32,27 @@ def removable_drives():
                 drives.append(Path(root))
         return drives
     if sys.platform.startswith("linux"):
-        try:
-            result = subprocess.run(["lsblk", "-J", "-o", "NAME,RM,TRAN,MOUNTPOINTS"],
-                                    capture_output=True, text=True, check=True, timeout=10)
-            devices = json.loads(result.stdout).get("blockdevices", [])
+        # Старые lsblk не знают колонку MOUNTPOINTS (только MOUNTPOINT,
+        # да ещё строкой, а не списком) — пробуем обе, иначе флешка
+        # на таких системах никогда не находилась автоматически.
+        for columns in ("NAME,RM,TRAN,MOUNTPOINTS", "NAME,RM,TRAN,MOUNTPOINT"):
+            try:
+                result = subprocess.run(["lsblk", "-J", "-o", columns],
+                                        capture_output=True, text=True, check=True, timeout=10)
+                devices = json.loads(result.stdout).get("blockdevices", [])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
             drives = []
 
             def visit(device, removable=False):
                 removable = removable or str(device.get("rm", "0")).lower() in ("1", "true") or device.get("tran") == "usb"
                 if removable:
-                    for mount in device.get("mountpoints") or []:
+                    mounts = device.get("mountpoints")
+                    if mounts is None:
+                        mounts = device.get("mountpoint")
+                    if isinstance(mounts, str):
+                        mounts = [mounts]
+                    for mount in mounts or []:
                         if mount and Path(mount).is_dir():
                             drives.append(Path(mount))
                 for child in device.get("children") or []:
@@ -49,8 +60,6 @@ def removable_drives():
             for device in devices:
                 visit(device)
             return sorted(set(drives))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
     return []
 
 
@@ -138,7 +147,8 @@ def choose_drive(prompt):
                        feedback + details).strip().strip('"')
         if value.lower() in ('q', 'quit'):
             return None
-        if value.isdigit() and 1 <= int(value) <= len(drives):
+        # isdigit() принимает и «²», от которого int() падает с трейсбэком.
+        if re.fullmatch(r"[0-9]+", value) and 1 <= int(value) <= len(drives):
             path = drives[int(value) - 1]
         else:
             path = Path(value).expanduser() if value else None
@@ -306,7 +316,12 @@ def prepare(drive, save_repos, save_wheels, python_versions=(), arch=None, basel
                     failures.append(name)
                     continue
                 if save_repos:
-                    shutil.copytree(project, stored)
+                    try:
+                        shutil.copytree(project, stored)
+                    except OSError as exc:
+                        launch.err('Не удалось скопировать %s: %s' % (name, exc))
+                        failures.append(name)
+                        continue
                     project = stored
             if save_wheels:
                 failures.extend(download_wheel_bundles(root, project, name, python_versions, arch, baseline))
@@ -406,14 +421,21 @@ def collect_options(prompt):
     if wheels:
         step = '03 / ЦЕЛЕВОЙ LINUX'
         versions = choose_python_versions(prompt, step)
+        # Раньше «X86_64» молча гонялся по кругу без подсказки, что не так.
+        arch_details = ()
         while True:
-            arch = prompt(step, 'Архитектура Linux-ПК: x86_64 / aarch64 [x86_64]').strip() or 'x86_64'
+            arch = prompt(step, 'Архитектура Linux-ПК: x86_64 / aarch64 [x86_64]',
+                          arch_details).strip().lower() or 'x86_64'
             if arch in ('x86_64', 'aarch64'):
                 break
+            arch_details = ('Архитектура: x86_64 или aarch64.',)
+        baseline_details = ()
         while True:
-            baseline = prompt(step, 'Минимальная glibc Linux-ПК: 2.17 / 2.28 [2.17]').strip() or '2.17'
+            baseline = prompt(step, 'Минимальная glibc Linux-ПК: 2.17 / 2.28 [2.17]',
+                              baseline_details).strip().lower() or '2.17'
             if baseline in ('2.17', '2.28'):
                 break
+            baseline_details = ('Минимальная glibc: 2.17 или 2.28.',)
     clean = overwrite and yes_no(
         prompt, 'Полностью заменить папку BOTYARA-GAMES?', '04 / РЕЖИМ ЗАПИСИ',
         ('Да: после успешной подготовки старая папка целиком удалится, включая личные файлы.',

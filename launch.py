@@ -21,6 +21,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -29,7 +30,7 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-__version__ = "2.3.7"
+__version__ = "2.3.8"
 
 # ============================== НАСТРОЙКИ ==============================
 
@@ -63,8 +64,33 @@ if os.environ.get("BOTYARA_REPOS"):
     REPO_LIST = [r.strip() for r in os.environ["BOTYARA_REPOS"].split(",") if r.strip()]
 
 
+# Имя репозитория станет куском пути внутри папок игр/флешки, поэтому
+# никакой «..», абсолютных путей и ведущих «.»/«-»: иначе подборка из
+# BOTYARA_REPOS могла бы увести clone/copy/delete за пределы папки игр.
+# (prepare_usb.py и update_repos_usb.sh проверяют так же.)
+_REPO_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_INVALID_REPO_WARNED = set()
+
+
+def valid_repo_name(name):
+    return (isinstance(name, str) and bool(_REPO_NAME_RE.fullmatch(name))
+            and name not in (".", "..") and not name.startswith((".", "-")))
+
+
 def ordered_repos():
-    return sorted(REPO_LIST, key=lambda name: name == GEARWORKS)
+    """REPO_LIST без дублей и мусора, Gearworks — последним."""
+    seen, repos = set(), []
+    for name in REPO_LIST:
+        if not valid_repo_name(name):
+            if isinstance(name, str) and name not in _INVALID_REPO_WARNED:
+                _INVALID_REPO_WARNED.add(name)
+                warn("пропускаю недопустимое имя репозитория: %r" % name)
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        repos.append(name)
+    return sorted(repos, key=lambda name: name == GEARWORKS)
 
 
 PROJECTS_DIR = Path.home() / ".config" / "systemd-backup"
@@ -140,9 +166,12 @@ turtledemo types typing unicodedata unittest urllib uuid venv warnings wave weak
 webbrowser wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo
 """.split())
 
-IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+([A-Za-z_][A-Za-z0-9_]*)", re.M)
+# Группы: (список после import) | (модуль после from). «import os, pygame»
+# должен давать ОБА модуля, а один только первый (старая версия regex).
+IMPORT_RE = re.compile(
+    r"(?:^|;)\s*(?:import\s+([^\n;]+)|from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b)", re.M)
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
-VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.M)
+VERSION_RE = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']', re.M)
 
 # ============================== ГРУВБОК ==============================
 
@@ -316,10 +345,24 @@ def info(msg): print(paint("  ▸ ", "blue_b") + msg)
 def dim(msg):  print(paint("    " + msg, "fg_dim"))
 
 def vtuple(v):
+    """Версия -> кортеж чисел для сравнения.
+
+    Дополняем нулями до трёх компонентов и НЕ отрезаем хвост:
+    раньше "2.3" < "2.3.0" (ложное «есть обновление»), а "2.3.7.1"
+    сравнивалась как "2.3.7" (обновление не замечалось вовсе).
+    """
     try:
-        return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) or (0,)
+        nums = [int(x) for x in re.findall(r"\d+", v or "")]
     except Exception:
-        return (0,)
+        nums = []
+    return tuple((nums + [0, 0, 0])[:max(3, len(nums))])
+
+
+def _ascii_number(raw):
+    """int от строки цифр или None. «²».isdigit() == True, а int() падает!"""
+    if raw and re.fullmatch(r"[0-9]+", raw):
+        return int(raw)
+    return None
 
 def read_version(path):
     try:
@@ -446,18 +489,43 @@ def _proxy_hostport(url):
 
 # ============================== РЕЕСТР ==============================
 
+def _atomic_write_text(path, text):
+    """Запись через временный файл + os.replace: обрыв посреди записи
+    не испортит исходный файл (раньше так гибли реестр и копия скрипта)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", dir=str(path.parent),
+                prefix="." + path.name + "-", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def load_registry():
     if not REGISTRY_FILE.exists():
         return {}
     try:
         data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        # Битые записи (не dict) выкидываем тут: раньше {"game": "текст"}
+        # ронял sync_registry/game_status AttributeError'ом на каждом старте.
+        return {k: v for k, v in data.items() if isinstance(v, dict)}
     except Exception:
         return {}
 
 def save_registry(reg):
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-    REGISTRY_FILE.write_text(json.dumps(reg, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(REGISTRY_FILE,
+                       json.dumps(reg, indent=2, ensure_ascii=False))
 
 def detect_entry(project):
     """run.py > app.py > main.py; если нет — единственный .py в корне; иначе None."""
@@ -480,11 +548,30 @@ def choose_entry(project):
     raw = ask(paint("  › ", "aqua_b") + "Какой запускать? (номер/имя, Enter — отложить): ")
     if not raw:
         return None
-    if raw.isdigit() and 1 <= int(raw) <= len(pyfiles):
-        return pyfiles[int(raw) - 1]
+    num = _ascii_number(raw)
+    if num is not None and 1 <= num <= len(pyfiles):
+        return pyfiles[num - 1]
     if raw in pyfiles:
         return raw
     return None
+
+def _imported_modules(text):
+    """Все модули из import/from в тексте (включая списки через запятую)."""
+    mods = set()
+    text = text.replace("\\\r\n", " ").replace("\\\n", " ")
+    for imp, frm in IMPORT_RE.findall(text):
+        if frm:
+            mods.add(frm.split(".")[0])
+            continue
+        for part in imp.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            mod = part.split(None, 1)[0].split(".")[0]
+            if mod.isidentifier():
+                mods.add(mod)
+    return mods
+
 
 def detect_imports(project):
     """Сканирует .py на import-ы, выкидывает stdlib и локальные модули,
@@ -502,13 +589,16 @@ def detect_imports(project):
         if count > 400:
             break
         try:
-            mods.update(IMPORT_RE.findall(p.read_text(encoding="utf-8", errors="ignore")))
+            mods.update(_imported_modules(p.read_text(encoding="utf-8", errors="ignore")))
         except Exception:
             continue
     local = {q.stem for q in project.glob("*.py") if q.is_file()}
     try:
         for q in project.iterdir():
-            if q.is_dir() and (q / "__init__.py").exists():
+            # Локальным может быть и namespace-пакет (папка с .py, но без
+            # __init__.py) — раньше он считался pip-зависимостью и ломал
+            # установку несуществующим пакетом.
+            if q.is_dir() and q.name not in (".venv", ".git") and any(q.rglob("*.py")):
                 local.add(q.name)
     except Exception:
         pass
@@ -542,6 +632,12 @@ def sync_registry(reg=None, quiet=False):
                     ok("реестр: добавлена %s" % d.name)
     for name in list(reg.keys()):
         item = reg[name]
+        if not isinstance(item, dict):
+            del reg[name]
+            changed = True
+            if not quiet:
+                warn("реестр: у %s битая запись — убираю" % name)
+            continue
         p = Path(item.get("path", ""))
         if not p.exists() or not any(p.glob("*.py")):
             del reg[name]
@@ -555,11 +651,16 @@ def sync_registry(reg=None, quiet=False):
             item["python"] = want_py
             changed = True
     if changed:
-        save_registry(reg)
+        try:
+            save_registry(reg)
+        except Exception as e:
+            warn("реестр не сохранился: %s" % e)
     return reg
 
 def game_status(info):
     """(цвет точки, подпись) — готовность игры к запуску."""
+    if not isinstance(info, dict):
+        return "red", "битая запись реестра"
     path = Path(info.get("path", ""))
     entry = info.get("entry")
     if not path.exists() or not any(path.glob("*.py")):
@@ -583,14 +684,38 @@ def parse_selection(raw, count):
     for part in re.split(r"[,\s]+", low):
         if not part:
             continue
-        if not part.isdigit():
+        n = _ascii_number(part)
+        if n is None:
             return None
-        n = int(part)
         if not (1 <= n <= count):
             return None
         if n not in nums:
             nums.append(n)
     return sorted(nums) if nums else None
+
+
+def find_game(reg, name):
+    """Ключ игры по имени: сначала точное совпадение, потом без учёта регистра.
+
+    Меню приводит ввод к нижнему регистру, поэтому «botyaraTD» и «botyaraRTS»
+    раньше было невозможно запустить по имени — только по номеру.
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    if name in reg:
+        return name
+    folded = name.casefold()
+    matches = [k for k in reg if isinstance(k, str) and k.casefold() == folded]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _is_inside_path(path, parent):
+    """path строго внутри parent (после resolve симлинков)."""
+    try:
+        p, base = Path(path).resolve(), Path(parent).resolve()
+    except Exception:
+        return False
+    return p != base and base in p.parents
 
 # ============================== УСТАНОВКА ==============================
 
@@ -940,9 +1065,17 @@ def install_games(online, reg, interactive=True):
                 stats["new"].append(repo)
             elif repo in flash:
                 warn("git не смог (%s) — копирую с флешки" % msg)
-                if dest.exists():
-                    shutil.rmtree(dest, ignore_errors=True)
-                shutil.copytree(flash[repo], dest)
+                try:
+                    if dest.exists():
+                        shutil.rmtree(dest, ignore_errors=True)
+                    shutil.copytree(flash[repo], dest)
+                except OSError as e:
+                    # Флешку выдернули / кончилось место: одна игра не должна
+                    # ронять установку остальных трейсбэком.
+                    err("%s: не скопировалась с флешки (%s)" % (repo, e))
+                    if repo not in stats["failed"]:
+                        stats["failed"].append(repo)
+                    continue
                 ok("%s: скопирован с флешки" % repo)
                 stats["new"].append(repo)
             else:
@@ -950,7 +1083,13 @@ def install_games(online, reg, interactive=True):
                 stats["failed"].append(repo)
         elif repo in flash:
             info("%s: копирую с флешки (оффлайн)" % repo)
-            shutil.copytree(flash[repo], dest)
+            try:
+                shutil.copytree(flash[repo], dest)
+            except OSError as e:
+                err("%s: не скопировалась с флешки (%s)" % (repo, e))
+                if repo not in stats["failed"]:
+                    stats["failed"].append(repo)
+                continue
             ok("скопирован")
             stats["new"].append(repo)
         else:
@@ -966,7 +1105,10 @@ def install_games(online, reg, interactive=True):
         else:
             reg.pop(repo, None)
 
-    save_registry(reg)
+    try:
+        save_registry(reg)
+    except Exception as e:
+        err("реестр не сохранился: %s" % e)
     return stats
 
 def install_summary(stats):
@@ -1019,7 +1161,10 @@ def install_alias():
             text = rc.read_text(encoding="utf-8", errors="ignore") if rc.exists() else ""
         except Exception:
             continue
-        have_alias = ("alias %s" % ALIAS_NAME) in text
+        # Настоящая строка alias, а не упоминание в комментарии:
+        # "# alias dimasbotyara ..." раньше блокировал установку alias.
+        have_alias = any(l.strip().startswith("alias %s=" % ALIAS_NAME)
+                         for l in text.splitlines())
         have_hist = HIST_MARKER in text
         if have_alias and (have_hist or not _wants_hist(rc)):
             touched.append((rc, "уже есть"))
@@ -1054,7 +1199,7 @@ def uninstall_alias():
                 if l.strip() != ALIAS_MARKER
                 and l.strip() != HIST_MARKER
                 and l.strip() not in HIST_LINES
-                and not l.strip().startswith("alias %s=" % ALIAS_NAME)]
+                and not re.match(r"alias\s+%s\s*=" % re.escape(ALIAS_NAME), l.strip())]
         if len(kept) == len(lines):
             touched.append((rc, "alias не найден"))
             continue
@@ -1173,11 +1318,16 @@ def self_update(confirm_first=False):
 
     target = Path(__file__).resolve() if INSTALLED_SCRIPT.resolve() == Path(__file__).resolve() \
         else INSTALLED_SCRIPT
+    # Обрезанный/битый файл с GitHub не должен заменять рабочий лаунчер:
+    # update_repos_usb.sh так уже проверяет, а здесь проверки не было.
+    try:
+        compile(data, str(target), "exec")
+    except SyntaxError as e:
+        err("скачанный launch.py не компилируется (%s) — не перезаписываю" % e)
+        return False
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.parent / (target.name + ".new")
-        tmp.write_text(data, encoding="utf-8")
-        os.replace(tmp, target)
+        _atomic_write_text(target, data)
         _make_executable(target)     # os.replace приносит права временного файла
         ok("обновлено до v%s → %s" % (remote, target))
         dim("перезапусти лаунчер, чтобы продолжить на новой версии")
@@ -1191,7 +1341,7 @@ def self_update(confirm_first=False):
         try:
             old_flash = read_version(flash_copy)
             if old_flash and vtuple(old_flash) < vtuple(remote):
-                flash_copy.write_text(data, encoding="utf-8")
+                _atomic_write_text(flash_copy, data)
                 _make_executable(flash_copy)
                 ok("флешка тоже обновлена: %s" % flash_copy)
         except Exception:
@@ -1294,15 +1444,15 @@ def collect_specs():
             return "—"
 
     def ip():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(0)
             sock.connect(("10.255.255.255", 1))
-            addr = sock.getsockname()[0]
-            sock.close()
-            return addr
+            return sock.getsockname()[0]
         except Exception:
             return "—"
+        finally:
+            sock.close()
 
     def packages():
         try:
@@ -1343,9 +1493,10 @@ def collect_specs():
     s["host"] = platform.node() or _read("/etc/hostname", "—")
     s["kernel"] = "%s %s" % (platform.system().lower(), platform.release())
     s["arch"] = platform.machine()
-    s["cpu"] = cpu_model()
+    # Через safe(): битая строка в /proc/cpuinfo не должна ронять --specs.
+    safe("cpu", cpu_model)
     s["cores"] = str(os.cpu_count() or "—")
-    s["freq"] = cpu_freq()
+    safe("freq", cpu_freq)
     safe("ram", ram)
     safe("swap", swap)
     safe("disk", disk)
@@ -1364,7 +1515,7 @@ def collect_specs():
     s["python"] = "%s (%s)" % (platform.python_version(), sys.executable)
     return s
 
-def show_specs():
+def show_specs(pause_at_end=True):
     clear()
     show_banner()
     s = collect_specs()
@@ -1397,7 +1548,8 @@ def show_specs():
     print()
     panel(lines, title="ХАРАКТЕРИСТИКИ КОМПЬЮТЕРА", accent="yellow")
     print()
-    pause("Enter — назад в меню")
+    if pause_at_end:
+        pause("Enter — назад в меню")
 
 # ============================== ЗАПУСК ИГР ==============================
 
@@ -1439,7 +1591,7 @@ def _imports_of(path):
             text = p.read_text(encoding="utf-8", errors="ignore")
         except Exception:
             continue
-        mods.update(m.lower() for m in IMPORT_RE.findall(text))
+        mods.update(m.lower() for m in _imported_modules(text))
     return mods
 
 
@@ -1630,10 +1782,12 @@ def delete_game(reg):
     for i, name in enumerate(names, 1):
         print(paint("  [%d] " % i, "fg_dim") + name)
     raw = ask(paint("  › ", "aqua_b") + "номер (Enter — отмена): ")
-    if not raw or not raw.isdigit() or not (1 <= int(raw) <= len(names)):
+    num = _ascii_number(raw)
+    if num is None or not (1 <= num <= len(names)):
         return
-    name = names[int(raw) - 1]
-    path = Path(reg[name].get("path", ""))
+    name = names[num - 1]
+    item = reg[name] if isinstance(reg[name], dict) else {}
+    path = Path(item.get("path", ""))
 
     print()
     info("что удаляем у %s?" % name)
@@ -1652,6 +1806,15 @@ def delete_game(reg):
         pause()
         return
     if path.exists() and path.is_dir():
+        if not _is_inside_path(path, PROJECTS_DIR):
+            # Подпорченный/подменённый реестр не должен уводить удаление
+            # за пределы папки игр: сносим только запись.
+            err("путь %s вне папки игр — папку не трогаю" % path)
+            del reg[name]
+            save_registry(reg)
+            ok("%s удалена из реестра (папка не тронута)" % name)
+            pause()
+            return
         really = confirm("точно снести %s целиком? назад дороги нет" % path, default=False)
         if not really:
             dim("отмена")
@@ -1679,13 +1842,16 @@ def repair_games(reg, names, online=None):
     fixed = 0
     for name in names:
         item = reg.get(name)
-        if not item:
+        if not isinstance(item, dict) or not item:
             warn("%s: нет в реестре — пропускаю" % name)
             continue
         project = Path(item.get("path", ""))
         print()
         if not project.exists() or not any(project.glob("*.py")):
             warn("%s: папка пропала — пропускаю" % name)
+            continue
+        if not _is_inside_path(project, PROJECTS_DIR):
+            warn("%s: путь %s вне папки игр — пропускаю" % (name, project))
             continue
         print(paint("🔧 " + name, "orange_b", "bold"))
         venv = project / ".venv"
@@ -1700,7 +1866,10 @@ def repair_games(reg, names, online=None):
             dim(".venv не было — соберу с нуля")
         if setup_project(project, reg, online):
             fixed += 1
-    save_registry(reg)
+    try:
+        save_registry(reg)
+    except Exception as e:
+        err("реестр не сохранился: %s" % e)
     return fixed
 
 def repair_menu(reg):
@@ -1896,8 +2065,8 @@ def menu_loop(reg):
             pause()
             continue
 
-        if choice.isdigit():
-            idx = int(choice)
+        idx = _ascii_number(choice)
+        if idx is not None:
             if 1 <= idx <= len(names):
                 if launch_detached(names[idx - 1], reg[names[idx - 1]], reg):
                     return
@@ -1906,8 +2075,11 @@ def menu_loop(reg):
                 pause()
             continue
 
-        if choice in reg:
-            if launch_detached(choice, reg[choice], reg):
+        # Имя игры: ввод уже в нижнем регистре, а ключи реестра — нет
+        # (botyaraTD/botyaraRTS) — ищем без учёта регистра.
+        key = find_game(reg, choice)
+        if key is not None:
+            if launch_detached(key, reg[key], reg):
                 return
             continue
 
@@ -1954,6 +2126,22 @@ def startup_flow():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
 
+    # Опечатки в флагах раньше молча открывали меню (после пароля!):
+    # «launch.py --instal» запускал обычный режим вместо ошибки.
+    known_flags = {"--version", "--help", "-h", "--specs", "--update", "--install", "--sync"}
+    unknown = [a for a in argv if a.startswith("-") and a not in known_flags]
+    if unknown:
+        err("неизвестная опция: %s" % unknown[0])
+        dim("подсказка: python3 launch.py --help")
+        return 2
+    positionals = [a for a in argv if not a.startswith("-")]
+    if len(positionals) > 1:
+        err("лишние аргументы: %s" % ", ".join(positionals[1:]))
+        return 2
+    if len(set(argv) & {"--install", "--sync", "--update"}) > 1:
+        err("опции --install/--sync/--update нельзя использовать вместе")
+        return 2
+
     if "--version" in argv:
         print("BOTYARA GAMES v%s" % __version__)
         return 0
@@ -1971,7 +2159,7 @@ def main(argv=None):
         return 0
 
     if "--specs" in argv:
-        show_specs()
+        show_specs(pause_at_end=False)
         return 0
 
     # всё остальное — за паролем
@@ -2005,7 +2193,7 @@ def main(argv=None):
     target = next((a for a in argv if not a.startswith("-")), None)
     if target is None:
         # нужно ли что-то докачать/обновить?
-        missing = [r for r in REPO_LIST if not (PROJECTS_DIR / r).is_dir()]
+        missing = [r for r in ordered_repos() if not (PROJECTS_DIR / r).is_dir()]
         # без сети гонять install_games смысла нет: он только сообщит об ошибках
         if missing and online:
             print()
@@ -2029,9 +2217,9 @@ def main(argv=None):
         menu_loop(reg)
         return 0
 
-    if target in reg:
-        launch_detached(target, reg[target], reg)
-        return 0
+    key = find_game(reg, target)
+    if key is not None:
+        return 0 if launch_detached(key, reg[key], reg) else 1
     err("игра %r не найдена в реестре. доступно: %s" % (target, ", ".join(sorted(reg)) or "ничего"))
     return 1
 

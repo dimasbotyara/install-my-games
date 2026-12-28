@@ -69,7 +69,7 @@ class USBTests(unittest.TestCase):
             options = prepare_usb.collect_options(mock.Mock(side_effect=[td, 'да', 'нет', 'нет', 'нет']))
             self.assertEqual(prepare_usb.prepare(*options), (root, []))
             self.assertTrue((root / 'keep.txt').is_file())
-            self.assertEqual(launch.read_version(launcher), '2.3.7')
+            self.assertEqual(launch.read_version(launcher), launch.__version__)
 
     def test_clean_replacement_removes_old_folder_only_after_success(self):
         with tempfile.TemporaryDirectory() as td:

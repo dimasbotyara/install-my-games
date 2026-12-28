@@ -25,6 +25,9 @@ jobs:
       - name: Byte-compile scripts
         run: python -m py_compile launch.py prepare_usb.py
 
+      - name: Shell syntax check
+        run: bash -n update_repos_usb.sh
+
       - name: Smoke — CLI entry points
         run: |
           python -I launch.py --version

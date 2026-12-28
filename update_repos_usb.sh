@@ -29,7 +29,7 @@ def refresh_launcher(current, target):
         version, data = current._fetch_remote()
         if not version:
             raise ValueError(data)
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
             raise ValueError("неизвестный формат версии: %s" % version)
         if current.vtuple(version) <= current.vtuple(current.__version__):
             current.info("оставляю launch.py v%s (на GitHub v%s)" % (current.__version__, version))
