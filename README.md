@@ -1,6 +1,6 @@
 # 🎮 BOTYARA GAMES — install-my-games
 
-Games installer & launcher for **school Linux computer labs** (v2.3.8).
+Games installer & launcher for **school Linux computer labs** (v2.4.0).
 
 In 2.3.7, the installer tries USB wheels for the game's Python first. With
 internet access, pip prefers compatible wheels but can build from source if
@@ -9,6 +9,13 @@ fail to install, the downloaded game is kept. When selected in `launch`, it
 checks its virtual environment, tries available USB wheels and, if needed,
 checks for internet access before retrying the installation. If it still can't
 start, the launcher explains why.
+
+In 2.4.0, when game copies are present in `repos/` next to the script, the
+USB stick is the **preferred** install source (faster, works offline) — but
+you choose with the arrow keys (↑/↓ + Enter; `BOTYARA_SOURCE=usb|github|auto`
+skips the question). The launcher also notices when a stick copy differs
+from the installed game (even a single repo, even with the same launcher
+version) and offers to refresh games from the stick.
 
 Runs from a **USB stick**: clones the games, builds venvs, installs dependencies,
 auto-detects entry points, keeps a game registry, shows PC specs and can even
@@ -63,9 +70,13 @@ python3 /run/media/you/FLASH/launch.py
    ```bash
    alias dimasbotyara="python3 ~/.config/systemd-backup/launch.py"
    ```
-4. **Downloads / updates the games** from GitHub (`git clone --depth 1`, then
-   `git pull` — and if a shallow clone can't fast-forward, it un-shallows first).
-   If GitHub is unreachable, falls back to offline copies in `repos/` on the stick.
+4. **Downloads / updates the games** — from the USB stick's `repos/` when they
+   are present (preferred, works offline), or from GitHub (`git clone --depth 1`,
+   then `git pull` — and if a shallow clone can't fast-forward, it un-shallows
+   first). At install time you pick the source with the arrow keys
+   (↑/↓ + Enter); `BOTYARA_SOURCE=usb|github|auto` skips the question. If a
+   stick copy differs from an installed game, the launcher offers to refresh
+   it from the stick even when the launcher version itself is unchanged.
 5. **Configures every game**: venv + dependencies (auto-detected) + entry point.
 6. **Launches games** from a gruvbox-dark menu (gruvbox palette only — yellow
    accents, dim panel borders, no rainbow).
@@ -239,8 +250,13 @@ FLASH/BOTYARA-GAMES/
 ```
 
 Without internet the installer copies games from `repos/` (keeping `.git`, so a
-later online `git pull` still works). Online always prefers GitHub — the stick
-copy is the fallback, not the source of truth. Run the **USB copy** of
+later online `git pull` still works). When `repos/` copies are present they are
+the preferred source even online — you can switch to GitHub with the arrow-key
+choice at install time (`BOTYARA_SOURCE=github` to skip the question). Installed
+games whose stick copy differs (by commit SHA — even one game is enough) are
+refreshed from the stick: files are copied over the installed game while its
+`.venv` and untracked files (saves) stay put, and uncommitted local edits are
+left alone with a warning. Run the **USB copy** of
 `launch.py` on the Linux PC (or `python3 /path/to/BOTYARA-GAMES/launch.py
 --install`), so it can find the adjacent folders. When offline, the launcher selects
 `wheels/<game>/cp3NN/` for the Python in the game's virtual environment and
@@ -306,10 +322,11 @@ CLI: `--install`, `--sync`, `--specs`, `--update`, `--version`, `--help`, or
 
 ## The game list
 
-Defaults live in `REPO_LIST` in `launch.py` — currently 16 repos from
+Defaults live in `REPO_LIST` in `launch.py` — currently 20 repos from
 [github.com/dimasbotyara](https://github.com/dimasbotyara), including
 `gearworks-industrial-age`, `botyaragames`, `cli-anims`, `alchemy-matcher`,
-`nnn-countdown` (CustomTkinter), and `botyaracloud` (Flask).
+`nnn-countdown` (CustomTkinter), `botyaracloud` (Flask), `botyaratrain`,
+`botyaraplane`, `massacre-rush`, and `monobotyara`.
 For a test run you can override it without editing the file:
 
 ```bash
