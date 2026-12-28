@@ -1,6 +1,6 @@
 # 🎮 BOTYARA GAMES — install-my-games
 
-Games installer & launcher for **school Linux computer labs** (v2.3.7).
+Games installer & launcher for **school Linux computer labs** (v2.3.8).
 
 In 2.3.7, the installer tries USB wheels for the game's Python first. With
 internet access, pip prefers compatible wheels but can build from source if

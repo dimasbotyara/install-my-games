@@ -909,7 +909,7 @@ class Versioning(unittest.TestCase):
         self.assertEqual(launch.vtuple("2.0.0"), (2, 0, 0))
         self.assertLess(launch.vtuple("2.0.0"), launch.vtuple("2.1.0"))
         self.assertLess(launch.vtuple("2.0.0"), launch.vtuple("10.0.0"))
-        self.assertEqual(launch.vtuple("мусор"), (0,))
+        self.assertEqual(launch.vtuple("мусор"), (0, 0, 0))
 
     def test_read_version(self):
         with tempfile.TemporaryDirectory() as td:
