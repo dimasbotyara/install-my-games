@@ -926,6 +926,10 @@ class Versioning(unittest.TestCase):
         self.assertIn("alchemy-matcher", launch.REPO_LIST)
         self.assertIn("nnn-countdown", launch.REPO_LIST)
         self.assertIn("botyaracloud", launch.REPO_LIST)
+        self.assertIn("botyaratrain", launch.REPO_LIST)
+        self.assertIn("botyaraplane", launch.REPO_LIST)
+        self.assertIn("massacre-rush", launch.REPO_LIST)
+        self.assertIn("monobotyara", launch.REPO_LIST)
 
     def test_alias_line_matches_spec(self):
         self.assertEqual(

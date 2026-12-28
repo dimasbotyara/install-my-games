@@ -9,6 +9,7 @@ BOTYARA GAMES — единственный скрипт: установщик + 
 Домашним ПК не место. Школе — самое то.
 """
 
+import filecmp
 import getpass
 import hashlib
 import hmac
@@ -30,7 +31,12 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-__version__ = "2.3.8"
+try:
+    import curses
+except ImportError:                      # нет curses — стрелочный выбор недоступен
+    curses = None
+
+__version__ = "2.4.0"
 
 # ============================== НАСТРОЙКИ ==============================
 
@@ -58,6 +64,10 @@ REPO_LIST = [
     "alchemy-matcher",
     "nnn-countdown",
     "botyaracloud",
+    "botyaratrain",
+    "botyaraplane",
+    "massacre-rush",
+    "monobotyara",
     GEARWORKS,
 ]
 if os.environ.get("BOTYARA_REPOS"):
@@ -904,6 +914,117 @@ def git_pull(dest):
     return False, "нет сети или ошибка git", False
 
 
+def _merge_copy_tree(src, dest):
+    """Копирует src поверх dest (кроме .git/.venv), True если изменилось.
+
+    Лишние файлы в dest не трогаем: там могут жить сейвы и .venv игры,
+    а вот изменённые/новые файлы с флешки обязаны попасть в игру.
+    """
+    changed = False
+    for item in Path(src).iterdir():
+        if item.name in (".git", ".venv"):
+            continue
+        target = Path(dest) / item.name
+        if item.is_symlink():
+            link = os.readlink(item)
+            if target.is_symlink() and os.readlink(target) == link:
+                continue
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+            target.symlink_to(link)
+            changed = True
+        elif item.is_dir():
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+            target.mkdir(parents=True, exist_ok=True)
+            if _merge_copy_tree(item, target):
+                changed = True
+        elif item.is_file():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            if target.is_file() and not target.is_symlink():
+                try:
+                    if filecmp.cmp(item, target, shallow=False):
+                        continue
+                except OSError:
+                    pass
+            shutil.copy2(item, target)
+            changed = True
+    return changed
+
+
+def sync_from_flash(dest, src):
+    """Обновляет установленную игру копией с флешки. (успех, сообщение, изменилось ли)
+
+    Работает без git-графов и сети: файлы копируются напрямую, а .git
+    установленной игры заменяется на .git копии с флешки, чтобы HEAD
+    совпадал с содержимым. Локальные незакоммиченные правки игры при
+    этом не затираем — такую игру честно пропускаем с объяснением.
+    .venv и прочие неследимые файлы на месте не трогаем.
+    """
+    dest, src = Path(dest), Path(src)
+    dsha, ssha = _head_sha(dest), _head_sha(src)
+    if dsha and ssha and dsha == ssha:
+        st = _git(dest, "status", "--porcelain", "--untracked-files=no", timeout=30)
+        if st is None or not st.stdout.strip():
+            return True, "уже новейшая (как на флешке)", False
+    if (dest / ".git").exists():
+        st = _git(dest, "status", "--porcelain", "--untracked-files=no", timeout=30)
+        if st is not None and st.returncode == 0 and st.stdout.strip():
+            return False, "локальные изменения в игре — с флешки не обновляю", False
+    try:
+        changed = _merge_copy_tree(src, dest)
+    except OSError as e:
+        return False, "не скопировалась с флешки (%s)" % e, False
+    src_git, dst_git = src / ".git", dest / ".git"
+    if src_git.is_dir():
+        trash = None
+        try:
+            if dst_git.exists() or dst_git.is_symlink():
+                trash = Path(tempfile.mkdtemp(prefix=".git-old-", dir=str(dest)))
+                dst_git.rename(trash / "git")
+            shutil.copytree(src_git, dst_git)
+        except OSError as e:
+            try:
+                if dst_git.exists() or dst_git.is_symlink():
+                    shutil.rmtree(dst_git, ignore_errors=True) \
+                        if dst_git.is_dir() and not dst_git.is_symlink() else dst_git.unlink(missing_ok=True)
+                if trash is not None and (trash / "git").exists():
+                    (trash / "git").rename(dst_git)
+            except OSError:
+                pass
+            return False, "не обновился .git с флешки (%s)" % e, changed
+        finally:
+            if trash is not None:
+                shutil.rmtree(trash, ignore_errors=True)
+    changed = changed or ssha != dsha
+    return True, ("обновлён с флешки" if changed else "уже новейшая (как на флешке)"), changed
+
+
+def flash_differences(flash=None):
+    """Игры из списка, где копия на флешке отличается от установленной.
+
+    Хотя бы одна такая игра — уже повод предложить обновление с флешки,
+    даже если версия самого лаунчера не менялась. Сравниваем по SHA HEAD;
+    если git есть только с одной стороны — тоже считаем, что отличается.
+    """
+    if flash is None:
+        flash = find_flash_repos()
+    wanted = set(ordered_repos())
+    diffs = []
+    for name, src in sorted(flash.items()):
+        if name not in wanted:
+            continue
+        dest = PROJECTS_DIR / name
+        if not dest.is_dir():
+            continue                       # отсутствующие — отдельный разговор (missing)
+        if _head_sha(dest) != _head_sha(src):
+            diffs.append(name)
+    return diffs
+
+
 def install_dependencies(project, py_bin, deps, online):
     wheels, reason = offline_wheel_bundle(project.name, py_bin)
     if wheels is not None:
@@ -1021,10 +1142,18 @@ def setup_project(project, reg, online, interactive=True):
     ok("готово")
     return entry is not None
 
-def install_games(online, reg, interactive=True):
-    """Клонирует/обновляет все игры из REPO_LIST и настраивает их."""
+def install_games(online, reg, interactive=True, source=None):
+    """Клонирует/обновляет все игры из REPO_LIST и настраивает их.
+
+    source: None/"auto" — флешка в приоритете, если её копии есть, иначе
+    GitHub; "usb" — с флешки (GitHub только для игр, которых на флешке нет,
+    и без молчаливого переключения при ошибке); "github" — как раньше:
+    сначала GitHub, флешка — запасной вариант.
+    """
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     flash = find_flash_repos()
+    prefer_usb = source != "github"
+    explicit_usb = source == "usb"
     # updated — реально обновлённые; fresh — уже были новейшими (не трогали)
     stats = {"new": [], "updated": [], "fresh": [], "ok": [], "failed": []}
     net_dead = False        # сеть отвалилась — дальше не мучаем git
@@ -1036,35 +1165,67 @@ def install_games(online, reg, interactive=True):
         dest = PROJECTS_DIR / repo
         print()
         if dest.is_dir() and (dest / ".git").is_dir():
-            if online and not net_dead:
-                good, msg, changed = git_pull(dest)
-                if good and changed:
-                    ok("%s: %s" % (repo, msg))
-                    stats["updated"].append(repo)
-                elif good:
-                    dim("%s: %s" % (repo, msg))
-                    stats["fresh"].append(repo)
-                else:
-                    err("%s: не обновился (%s)" % (repo, msg))
+            handled = False
+            if prefer_usb and repo in flash:
+                good, msg, changed = sync_from_flash(dest, flash[repo])
+                if good:
+                    if changed:
+                        ok("%s: %s" % (repo, msg))
+                        stats["updated"].append(repo)
+                    else:
+                        dim("%s: %s" % (repo, msg))
+                        stats["fresh"].append(repo)
+                    handled = True
+                elif explicit_usb:
+                    # Пользователь явно выбрал флешку — молча на GitHub не уходим.
+                    err("%s: %s" % (repo, msg))
                     stats["failed"].append(repo)
-                    if msg == "нет сети или ошибка git":
-                        # сеть легла: не тратим по минуте на каждый репозиторий
-                        net_dead = True
-                        warn("сеть недоступна — остальные обновления пропускаю")
-            elif online:
-                dim("%s: не трогаю — сеть недоступна" % repo)
-            else:
-                dim("%s: есть, но без сети не обновить" % repo)
+                    handled = True
+                else:
+                    err("%s: с флешки не вышло (%s)" % (repo, msg))
+                    if online:
+                        warn("%s: пробую обновить с GitHub" % repo)
+            if not handled:
+                if online and not net_dead:
+                    good, msg, changed = git_pull(dest)
+                    if good and changed:
+                        ok("%s: %s" % (repo, msg))
+                        stats["updated"].append(repo)
+                    elif good:
+                        dim("%s: %s" % (repo, msg))
+                        stats["fresh"].append(repo)
+                    else:
+                        err("%s: не обновился (%s)" % (repo, msg))
+                        stats["failed"].append(repo)
+                        if msg == "нет сети или ошибка git":
+                            # сеть легла: не тратим по минуте на каждый репозиторий
+                            net_dead = True
+                            warn("сеть недоступна — остальные обновления пропускаю")
+                elif online:
+                    dim("%s: не трогаю — сеть недоступна" % repo)
+                else:
+                    dim("%s: есть, но без сети не обновить" % repo)
         elif dest.is_dir():
-            warn("%s: папка есть, но не git — не трогаю" % repo)
-        elif online:
-            info("клонирую github.com/%s/%s ..." % (GH_USER, repo))
-            good, msg = git_clone("https://github.com/%s/%s.git" % (GH_USER, repo), dest)
-            if good:
-                ok("%s: склонирован" % repo)
-                stats["new"].append(repo)
-            elif repo in flash:
-                warn("git не смог (%s) — копирую с флешки" % msg)
+            if prefer_usb and repo in flash:
+                good, msg, changed = sync_from_flash(dest, flash[repo])
+                if good:
+                    if changed:
+                        ok("%s: %s" % (repo, msg))
+                        stats["updated"].append(repo)
+                    else:
+                        dim("%s: %s" % (repo, msg))
+                        stats["fresh"].append(repo)
+                else:
+                    err("%s: %s" % (repo, msg))
+                    if repo not in stats["failed"]:
+                        stats["failed"].append(repo)
+            else:
+                warn("%s: папка есть, но не git — не трогаю" % repo)
+        else:
+            copied = False
+            copy_failed = False
+            if prefer_usb and repo in flash:
+                info("%s: копирую с флешки" % repo)
                 try:
                     if dest.exists():
                         shutil.rmtree(dest, ignore_errors=True)
@@ -1073,29 +1234,59 @@ def install_games(online, reg, interactive=True):
                     # Флешку выдернули / кончилось место: одна игра не должна
                     # ронять установку остальных трейсбэком.
                     err("%s: не скопировалась с флешки (%s)" % (repo, e))
+                    copy_failed = True
+                    if explicit_usb:
+                        stats["failed"].append(repo)
+                        continue
+                    if online:
+                        warn("%s: пробую скачать с GitHub" % repo)
+                else:
+                    ok("%s: скопирован с флешки" % repo)
+                    stats["new"].append(repo)
+                    copied = True
+            if not copied:
+                if online:
+                    info("клонирую github.com/%s/%s ..." % (GH_USER, repo))
+                    good, msg = git_clone("https://github.com/%s/%s.git" % (GH_USER, repo), dest)
+                    if good:
+                        ok("%s: склонирован" % repo)
+                        stats["new"].append(repo)
+                    elif repo in flash and not copy_failed:
+                        # Клонирование не вышло, а флешка в этом режиме была
+                        # только запасным вариантом — копируем с неё.
+                        warn("git не смог (%s) — копирую с флешки" % msg)
+                        try:
+                            if dest.exists():
+                                shutil.rmtree(dest, ignore_errors=True)
+                            shutil.copytree(flash[repo], dest)
+                        except OSError as e:
+                            err("%s: не скопировалась с флешки (%s)" % (repo, e))
+                            if repo not in stats["failed"]:
+                                stats["failed"].append(repo)
+                            continue
+                        ok("%s: скопирован с флешки" % repo)
+                        stats["new"].append(repo)
+                    else:
+                        err("%s: не скачался (%s)" % (repo, msg))
+                        if repo not in stats["failed"]:
+                            stats["failed"].append(repo)
+                elif repo in flash and not copy_failed:
+                    info("%s: копирую с флешки (оффлайн)" % repo)
+                    try:
+                        shutil.copytree(flash[repo], dest)
+                    except OSError as e:
+                        err("%s: не скопировалась с флешки (%s)" % (repo, e))
+                        if repo not in stats["failed"]:
+                            stats["failed"].append(repo)
+                        continue
+                    ok("скопирован")
+                    stats["new"].append(repo)
+                else:
+                    if not copy_failed:
+                        err("%s: нет ни сети, ни оффлайн-копии на флешке" % repo)
                     if repo not in stats["failed"]:
                         stats["failed"].append(repo)
                     continue
-                ok("%s: скопирован с флешки" % repo)
-                stats["new"].append(repo)
-            else:
-                err("%s: не скачался (%s)" % (repo, msg))
-                stats["failed"].append(repo)
-        elif repo in flash:
-            info("%s: копирую с флешки (оффлайн)" % repo)
-            try:
-                shutil.copytree(flash[repo], dest)
-            except OSError as e:
-                err("%s: не скопировалась с флешки (%s)" % (repo, e))
-                if repo not in stats["failed"]:
-                    stats["failed"].append(repo)
-                continue
-            ok("скопирован")
-            stats["new"].append(repo)
-        else:
-            err("%s: нет ни сети, ни оффлайн-копии на флешке" % repo)
-            stats["failed"].append(repo)
-            continue
 
         if dest.is_dir() and any(dest.glob("*.py")):
             if setup_project(dest, reg, online, interactive):
@@ -1127,6 +1318,181 @@ def install_summary(stats):
         lines.append("")
         lines.append(paint("  всё уже было свежим — обновлять нечего 😌", "green_b"))
     panel(lines, title="ИТОГИ УСТАНОВКИ", accent="yellow")
+
+# ============================== ВЫБОР ИСТОЧНИКА (СТРЕЛКИ) ==============================
+#
+# Когда рядом со скриптом лежат репозитории с флешки (repos/), установка
+# с флешки предлагается первой — она быстрее и работает без интернета.
+# С GitHub всегда можно переключиться стрелками (или наоборот).
+# BOTYARA_SOURCE=usb|github|auto отключает вопрос для скриптов/автоматики.
+
+_SOURCE_LABELS = {
+    "usb": "С флешки (рекомендуется)",
+    "github": "С GitHub (интернет)",
+    "auto": "Авто (флешка, если есть, иначе GitHub)",
+    "cancel": "Отмена",
+}
+
+
+def _selector_step(index, action, count):
+    """Один шаг стрелочного выбора: (действие, значение).
+
+    action: "up"/"down"/"select"/"cancel"/прочее. Ходим по кругу.
+    """
+    if count <= 0:
+        return "cancel", None
+    if action == "up":
+        return "move", (index - 1) % count
+    if action == "down":
+        return "move", (index + 1) % count
+    if action == "select":
+        return "select", index
+    if action == "cancel":
+        return "cancel", None
+    return "noop", index
+
+
+def _peek_escape_tail(screen):
+    """Хвост ESC-последовательности ([B, OA, ...) или None, если это голый Esc."""
+    timeout = getattr(screen, "timeout", None)
+    if timeout is None:
+        return None
+    try:
+        timeout(80)
+        first = screen.get_wch()
+        if first not in ("[", "O"):
+            return None
+        second = screen.get_wch()
+        return first + second if isinstance(second, str) else None
+    except Exception:
+        return None
+    finally:
+        try:
+            timeout(-1)
+        except Exception:
+            pass
+
+
+def _curses_select(screen, title, options, default_idx=0):
+    """Стрелочный выбор в curses. Возвращает индекс или None (отмена)."""
+    try:
+        screen.curs_set(0)
+    except Exception:
+        pass
+    index = default_idx
+    while True:
+        screen.erase()
+        try:
+            height, width = screen.getmaxyx()
+        except Exception:
+            height, width = 24, 80
+        if height < len(options) + 3 or width < 20:
+            raise curses.error("terminal too small")
+
+        def line(row, text, attr=0):
+            screen.addnstr(row, 2, text, max(width - 4, 1), attr)
+
+        line(0, title, curses.A_BOLD)
+        for i, label in enumerate(options):
+            if i == index:
+                line(2 + i, "▸ " + label, curses.A_BOLD | curses.A_REVERSE)
+            else:
+                line(2 + i, "  " + label)
+        line(2 + len(options) + 1, "Стрелки ↑/↓ (или j/k) — выбор, Enter — подтвердить, Esc/q — отмена")
+        screen.refresh()
+
+        key = screen.get_wch()
+        if key == "\x1b":
+            # Голый Esc — отмена, но стрелки некоторые терминалы шлют как
+            # ESC[B / ESC[A / ESC O B / ESC O A, и ncurses может отдать
+            # ESC первым байтом. Досматриваем хвост последовательности.
+            tail = _peek_escape_tail(screen)
+            if tail in ("[B", "OB"):
+                action = "down"
+            elif tail in ("[A", "OA"):
+                action = "up"
+            else:
+                return None
+        elif isinstance(key, str) and key in ("\x1b[B", "\x1bOB"):
+            action = "down"
+        elif isinstance(key, str) and key in ("\x1b[A", "\x1bOA"):
+            action = "up"
+        elif key in ("q", "Q"):
+            return None
+        elif key in ("\n", "\r", curses.KEY_ENTER):
+            action = "select"
+        elif key == curses.KEY_UP or key in ("k", "K"):
+            action = "up"
+        elif key == curses.KEY_DOWN or key in ("j", "J"):
+            action = "down"
+        else:
+            action = "noop"
+        kind, value = _selector_step(index, action, len(options))
+        if kind == "select":
+            return value
+        if kind == "cancel":
+            return None
+        index = value
+
+
+def _text_select(title, options, default_idx=0):
+    """Текстовый вариант выбора (нет curses / тупой терминал)."""
+    print(paint("  " + title, "yellow_b", "bold"))
+    for i, label in enumerate(options, 1):
+        mark = paint(" *", "green_b", "bold") if i - 1 == default_idx else ""
+        print("    [%d] %s%s" % (i, label, mark))
+    while True:
+        raw = ask(paint("  › ", "aqua_b") + "номер (Enter — вариант со *): ", default="")
+        if raw is None:
+            raw = ""
+        raw = raw.strip()
+        if raw == "":
+            return default_idx
+        if raw.lower() in ("q", "quit", "отмена"):
+            return None
+        num = _ascii_number(raw)
+        if num is not None and 1 <= num <= len(options):
+            return num - 1
+        warn("номер от 1 до %d, Enter или q" % len(options))
+
+
+def choose_from_list(title, options, default_idx=0):
+    """Стрелочный выбор, если можно (TTY+curses), иначе текстовый."""
+    if (curses is not None and sys.stdin.isatty() and sys.stdout.isatty()
+            and os.environ.get("TERM") not in (None, "", "dumb")
+            and "NO_COLOR" not in os.environ):
+        try:
+            return curses.wrapper(lambda scr: _curses_select(scr, title, options, default_idx))
+        except curses.error:
+            warn("стрелочный выбор недоступен — использую текстовый режим")
+    return _text_select(title, options, default_idx)
+
+
+def choose_source(online, has_flash, interactive=True, title="Откуда ставить и обновлять игры?"):
+    """Выбор источника игр: "usb" / "github" / "auto" / None (отмена).
+
+    Без терминала (пайпы, тесты) и при BOTYARA_SOURCE вопрос не задаётся:
+    флешка в приоритете, если её репозитории есть, иначе GitHub.
+    """
+    env = os.environ.get("BOTYARA_SOURCE", "").strip().lower()
+    if env in ("usb", "github", "auto"):
+        return env
+    default = "usb" if has_flash else ("github" if online else "auto")
+    if not interactive or not sys.stdin.isatty() or not sys.stdout.isatty():
+        return default
+    values = []
+    if has_flash:
+        values.append("usb")
+    if online:
+        values.append("github")
+    if not values:
+        return default
+    values.append("cancel")
+    idx = choose_from_list(title, [_SOURCE_LABELS[v] for v in values], 0)
+    if idx is None:
+        return None
+    return values[idx] if values[idx] != "cancel" else None
+
 
 # ============================== ALIAS / САМОУСТАНОВКА ==============================
 
@@ -2034,7 +2400,11 @@ def menu_loop(reg):
         if choice in ("i", "ш"):
             online = internet_ok()
             reg = sync_registry(reg)
-            stats = install_games(online, reg)
+            source = choose_source(online, bool(find_flash_repos()))
+            if source is None:
+                dim("установка отменена")
+                continue
+            stats = install_games(online, reg, source=source)
             install_summary(stats)
             pause()
             reg = sync_registry(reg)
@@ -2156,6 +2526,7 @@ def main(argv=None):
         print("  --specs          характеристики компьютера")
         print("  --update         проверить обновление скрипта")
         print("  --version        версия")
+        print("  BOTYARA_SOURCE=usb|github|auto  источник игр без стрелочного выбора")
         return 0
 
     if "--specs" in argv:
@@ -2182,7 +2553,13 @@ def main(argv=None):
         if "--sync" in argv:
             ok("реестр: %d игр" % len(reg))
             return 0
-        stats = install_games(online, reg)
+        source = choose_source(online, bool(find_flash_repos()),
+                               interactive=sys.stdin.isatty(),
+                               title="Откуда ставить игры? (флешка в приоритете)")
+        if source is None:
+            dim("установка отменена")
+            return 130
+        stats = install_games(online, reg, source=source)
         install_summary(stats)
         return 1 if stats.get("failed") else 0
 
@@ -2192,24 +2569,30 @@ def main(argv=None):
 
     target = next((a for a in argv if not a.startswith("-")), None)
     if target is None:
-        # нужно ли что-то докачать/обновить?
+        # Нужно ли что-то докачать/обновить? Кроме отсутствующих игр смотрим
+        # ещё и те, чьи копии на флешке отличаются от установленных: даже
+        # с той же версией лаунчера игры с флешки можно освежить (хотя бы
+        # одна отличающаяся игра — уже повод предложить).
         missing = [r for r in ordered_repos() if not (PROJECTS_DIR / r).is_dir()]
-        # без сети гонять install_games смысла нет: он только сообщит об ошибках
-        if missing and online:
+        flash = find_flash_repos()
+        differing = flash_differences(flash)
+        copiable = [r for r in missing if r in flash]
+        if missing or differing:
             print()
-            info("не хватает %d игр: %s..." % (len(missing), ", ".join(missing[:4])))
-            if confirm("скачать/обновить игры с GitHub сейчас?", default=True):
-                stats = install_games(online, reg)
-                install_summary(stats)
-                reg = sync_registry(reg)
-        elif missing:
-            flash = find_flash_repos()
-            copiable = [r for r in missing if r in flash]
-            if copiable:
-                info("без сети — скопирую с флешки: %s" % ", ".join(copiable))
-                stats = install_games(online, reg)
-                install_summary(stats)
-                reg = sync_registry(reg)
+            if differing:
+                info("на флешке есть обновления игр (отличаются от установленных): %s"
+                     % ", ".join(differing))
+            if missing:
+                info("не хватает %d игр: %s..." % (len(missing), ", ".join(missing[:4])))
+            # без сети и без копий на флешке гонять install_games смысла нет
+            if online or copiable or differing:
+                source = choose_source(online, bool(flash))
+                if source is None:
+                    dim("обновление отложено — обновить вручную: [i]")
+                else:
+                    stats = install_games(online, reg, source=source)
+                    install_summary(stats)
+                    reg = sync_registry(reg)
         elif online:
             # всё стоит — вопрос «обновить игры?» на каждый вход только мешает
             dim("игры уже установлены — обновить вручную: [i]")
